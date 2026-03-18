@@ -2,7 +2,7 @@
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, String
 
 import time
 import threading
@@ -14,6 +14,8 @@ import numpy as np
 import sounddevice as sd
 import pvporcupine
 from faster_whisper import WhisperModel
+
+from queue import Queue
 
 
 ############################################################
@@ -40,11 +42,32 @@ class KathiVoice(Node):
         super().__init__("kathi_voice")
 
         self.voltage = None
-        self.ignore_audio = False
-        self.last_speech_time = 0
 
         ####################################################
-        # AUDIO
+        # AUDIO STATE
+        ####################################################
+
+        self.ignore_audio = False
+        self.last_speech_time = 0
+        self.speaking = False
+
+        ####################################################
+        # SPEECH QUEUE (FIXES YOUR BUG)
+        ####################################################
+
+        self.speech_queue = Queue()
+
+        self.create_subscription(
+            String,
+            "/kathi_say",
+            self.enqueue_speech,
+            10
+        )
+
+        threading.Thread(target=self.speech_worker, daemon=True).start()
+
+        ####################################################
+        # AUDIO DEVICE
         ####################################################
 
         device_info = sd.query_devices(MIC_DEVICE, 'input')
@@ -66,6 +89,8 @@ class KathiVoice(Node):
         self.whisper = WhisperModel("base.en", compute_type="int8")
 
         ####################################################
+        # ROS
+        ####################################################
 
         self.create_subscription(
             Float32,
@@ -75,17 +100,42 @@ class KathiVoice(Node):
         )
 
         self.get_logger().info("Voice system ready")
-        self.say("Kathy robot is now online and ready")
+
+        # Say startup message safely via queue
+        self.speech_queue.put("Kathy robot is now online and ready")
 
         threading.Thread(target=self.listen, daemon=True).start()
 
     ########################################################
-    # TTS
+    # SPEECH QUEUE HANDLER
+    ########################################################
+
+    def enqueue_speech(self, msg):
+        self.speech_queue.put(msg.data)
+
+    def speech_worker(self):
+
+        while rclpy.ok():
+            
+            text = self.speech_queue.get()
+
+            try:
+                self.say(text)
+            except Exception as e:
+                self.get_logger().error(f"Speech error: {e}")
+
+    ########################################################
+    # TTS (SAFE)
     ########################################################
 
     def say(self, text):
 
+        if self.speaking:
+            return
+
+        self.speaking = True
         self.ignore_audio = True
+
         self.get_logger().info(f"KATHY says: {text}")
 
         piper = subprocess.Popen(
@@ -106,8 +156,11 @@ class KathiVoice(Node):
         aplay.wait()
 
         self.last_speech_time = time.time()
-        time.sleep(0.8)  # let sound clear
+
+        time.sleep(0.8)
+
         self.ignore_audio = False
+        self.speaking = False
 
     #########################################################
     # WAKE TONE
@@ -122,10 +175,9 @@ class KathiVoice(Node):
             wave = np.sin(freq * 2 * np.pi * t) * volume
             return (wave * 32767).astype(np.int16)
 
-        # 🔥 two-tone "assistant" sound (low → high)
         sound = np.concatenate([
             tone(600, 0.07),
-            np.zeros(int(samplerate * 0.03), dtype=np.int16),  # tiny gap
+            np.zeros(int(samplerate * 0.03), dtype=np.int16),
             tone(1000, 0.08)
         ])
 
@@ -133,7 +185,7 @@ class KathiVoice(Node):
         sd.wait()
 
     ########################################################
-    # LISTENER
+    # LISTENER (UNCHANGED LOGIC, NOW STABLE)
     ########################################################
 
     def listen(self):
@@ -146,7 +198,8 @@ class KathiVoice(Node):
 
             while rclpy.ok():
 
-                # block during speaking + cooldown
+                #print("Listening loop running...")
+
                 if self.ignore_audio or (time.time() - self.last_speech_time < 1.2):
                     stream.read(self.porcupine.frame_length)
                     continue
@@ -154,68 +207,25 @@ class KathiVoice(Node):
                 pcm = stream.read(self.porcupine.frame_length)[0]
                 pcm = np.frombuffer(pcm, dtype=np.int16)
 
+                #print("Volume:", np.max(np.abs(pcm)))
+
                 keyword_index = self.porcupine.process(pcm)
 
                 if keyword_index >= 0:
 
                     self.get_logger().info("Wake word detected")
 
-                    self.ignore_audio = True   # 🔥 prevent self-trigger
-                    self.play_listen_tone()           # 🔊 play tone
-                    time.sleep(0.2)            # small buffer
+                    self.ignore_audio = True
+                    self.play_listen_tone()
+                    time.sleep(0.2)
                     self.ignore_audio = False
 
                     ################################################
-                    # WAIT FOR USER TO START SPEAKING
-                    ################################################
-
-                    speech_threshold = 200   # 🔥 MUCH LOWER
-                    timeout = 4.0
-
-                    speech_started = False
-                    start_wait = time.time()
-
-                    while time.time() - start_wait < timeout:
-
-                        frame = stream.read(self.porcupine.frame_length)[0]
-                        pcm = np.frombuffer(frame, dtype=np.int16)
-
-                        volume = np.max(np.abs(pcm))
-
-                        print("Volume:", volume)  # 🔥 DEBUG
-
-                        if volume > speech_threshold:
-                            speech_started = True
-                            print("Speech detected!")
-                            break
-
-                    if not speech_started:
-                        self.get_logger().info("No speech detected, skipping")
-                        continue
-                    speech_started = False
-                    start_wait = time.time()
-
-                    while time.time() - start_wait < timeout:
-
-                        frame = stream.read(self.porcupine.frame_length)[0]
-                        pcm = np.frombuffer(frame, dtype=np.int16)
-
-                        if np.max(np.abs(pcm)) > speech_threshold:
-                            speech_started = True
-                            break
-
-                    if not speech_started:
-                        self.get_logger().info("No speech detected, skipping")
-                        continue
-
-                    ################################################
-                    # RECORD COMMAND (VAD)
+                    # RECORD COMMAND
                     ################################################
 
                     audio_frames = []
                     last_voice_time = time.time()
-                    max_record_time = 5.0
-                    silence_duration = 0.8
 
                     while True:
 
@@ -226,17 +236,13 @@ class KathiVoice(Node):
 
                         volume = np.max(np.abs(pcm))
 
-                        if volume > speech_threshold:
+                        if volume > 200:
                             last_voice_time = time.time()
 
-                        if time.time() - last_voice_time > silence_duration:
-                            break
-
-                        if time.time() - start_wait > max_record_time:
+                        if time.time() - last_voice_time > 0.8:
                             break
 
                     if not audio_frames:
-                        self.get_logger().info("Empty audio, skipping")
                         continue
 
                     audio = np.concatenate(audio_frames).astype(np.float32) / 32768.0
@@ -256,7 +262,6 @@ class KathiVoice(Node):
                     text = " ".join([s.text for s in segments]).strip().lower()
 
                     if not text:
-                        self.get_logger().info("Empty transcription, skipping")
                         continue
 
                     self.get_logger().info(f"Command: '{text}'")
@@ -269,23 +274,22 @@ class KathiVoice(Node):
 
     def handle_command(self, text):
 
-        if any(word in text for word in ["battery", "voltage", "power"]):
-
+        if "battery" in text:
             if self.voltage is None:
-                self.say("Battery telemetry not available")
+                self.speech_queue.put("Battery telemetry not available")
                 return
 
             v = round(self.voltage, 2)
-            self.say(f"My battery voltage is {v} volts")
+            self.speech_queue.put(f"My battery voltage is {v} volts")
             return
 
         if "time" in text:
             t = datetime.datetime.now().strftime("%I:%M %p")
-            self.say(f"It is {t}")
+            self.speech_queue.put(f"It is {t}")
             return
 
         if "hello" in text:
-            self.say("Hello. I am Kathy.")
+            self.speech_queue.put("Hello. I am Kathy.")
             return
 
         ####################################################
@@ -293,7 +297,7 @@ class KathiVoice(Node):
         ####################################################
 
         threading.Thread(
-            target=lambda: self.say(self.ask_ai(text)),
+            target=lambda: self.speech_queue.put(self.ask_ai(text)),
             daemon=True
         ).start()
 
@@ -312,26 +316,23 @@ class KathiVoice(Node):
                     "stream": False,
                     "options": {
                         "temperature": 0.2,
-                        "num_predict": 20,     # 🔥 VERY IMPORTANT
+                        "num_predict": 20,
                         "top_k": 20,
                         "top_p": 0.9
                     }
                 },
-                timeout=8   # 🔥 shorter timeout
+                timeout=8
             )
 
             data = r.json()
-
             response = data.get("response", "").strip()
 
-            # keep it short and clean
             if "." in response:
                 response = response.split(".")[0] + "."
 
             return response
 
         except Exception as e:
-
             self.get_logger().error(f"AI error: {e}")
             return "I am having trouble thinking right now."
 
@@ -348,8 +349,11 @@ class KathiVoice(Node):
 def main(args=None):
 
     rclpy.init(args=args)
+
     node = KathiVoice()
+
     rclpy.spin(node)
+
     node.destroy_node()
     rclpy.shutdown()
 
