@@ -42,6 +42,14 @@ class KathiVoice(Node):
         super().__init__("kathi_voice")
 
         self.voltage = None
+        ####################################################
+        # LOW BATTERY WARNING
+        ####################################################
+
+        self.low_battery_threshold = 11.2
+        self.low_battery_triggered = False
+        self.last_low_battery_time = 0
+        self.low_battery_cooldown = 30.0  # seconds
 
         ####################################################
         # AUDIO STATE
@@ -341,8 +349,38 @@ class KathiVoice(Node):
     ########################################################
 
     def voltage_callback(self, msg):
+
         self.voltage = msg.data
 
+        if self.voltage is None:
+            return
+
+        v = self.voltage
+        now = time.time()
+
+        ##################################################
+        # LOW BATTERY DETECT
+        ##################################################
+
+        if v < self.low_battery_threshold:
+
+            # Only warn if not already triggered OR cooldown passed
+            if (not self.low_battery_triggered) or (now - self.last_low_battery_time > self.low_battery_cooldown):
+
+                self.get_logger().warn(f"LOW BATTERY: {v:.2f}V")
+
+                self.speech_queue.put(f"Warning. Battery low. {v:.1f} volts.")
+
+                self.low_battery_triggered = True
+                self.last_low_battery_time = now
+
+        ##################################################
+        # RESET WHEN BATTERY RECOVERS
+        ##################################################
+
+        elif v > (self.low_battery_threshold + 0.3):
+
+            self.low_battery_triggered = False
 
 ############################################################
 

@@ -2,7 +2,8 @@
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+
+from std_msgs.msg import String, Int32MultiArray
 from geometry_msgs.msg import Twist
 
 import json
@@ -15,6 +16,10 @@ class BallTracker(Node):
 
         super().__init__("ball_tracker")
 
+        ##################################################
+        # ROS
+        ##################################################
+
         self.sub = self.create_subscription(
             String,
             "/detections",
@@ -23,18 +28,34 @@ class BallTracker(Node):
         )
 
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
-        self.voice_pub = self.create_publisher(String, "/kathi_say", 10)
 
-        self.state = "SEARCHING"
+        self.servo_pub = self.create_publisher(
+            Int32MultiArray,
+            "/servo_cmd",
+            10
+        )
+
+        self.voice_pub = self.create_publisher(
+            String,
+            "/kathi_say",
+            10
+        )
+
+        ##################################################
+        # STATE
+        ##################################################
+
+        self.camera_tilt = 80
+        self.last_servo_time = 0.0
 
         self.started = False
+        self.state = "SEARCHING"
+
+        ##################################################
+
         self.create_timer(1.0, self.startup_once)
 
-        self.last_seen_time = 0.0
-        self.last_ball = None
-        self.lost_timeout = 1.0
-
-        self.get_logger().info("Ball tracker (depth) ready")
+        self.get_logger().info("Ball tracker ready 🚀")
 
     ########################################################
 
@@ -48,6 +69,13 @@ class BallTracker(Node):
 
     ########################################################
 
+    def publish_servos(self):
+        msg = Int32MultiArray()
+        msg.data = [90, 90, int(self.camera_tilt)]
+        self.servo_pub.publish(msg)
+
+    ########################################################
+
     def detection_callback(self, msg):
 
         if self.state == "ARRIVED":
@@ -56,98 +84,101 @@ class BallTracker(Node):
         data = json.loads(msg.data)
 
         frame_w = data["frame_w"]
+        frame_h = data["frame_h"]
         detections = data["detections"]
 
-        valid_labels = ["sports ball", "apple", "orange"]
+        ####################################################
+        # Find ball
+        ####################################################
 
         ball = None
 
         for d in detections:
-
-            if d["class"] in valid_labels and d["conf"] > 0.5:
-
-                aspect_ratio = d["w"] / max(d["h"], 1)
-
-                if 0.5 < aspect_ratio < 1.5:
-                    ball = d
-                    break
+            if d["class"] in ["sports ball", "apple", "orange", "frisbee", "donut"]:
+                ball = d
+                break
 
         ####################################################
-        # MEMORY
+        # SEARCHING
         ####################################################
-
-        if ball is not None:
-            self.last_seen_time = time.time()
-            self.last_ball = ball
-
-        now = time.time()
 
         if ball is None:
-
-            if (now - self.last_seen_time) < self.lost_timeout and self.last_ball is not None:
-                ball = self.last_ball
-            else:
-                twist = Twist()
-                twist.angular.z = 0.4
-                self.cmd_pub.publish(twist)
-                return
+            twist = Twist()
+            twist.angular.z = 0.4
+            self.cmd_pub.publish(twist)
+            return
 
         ####################################################
         # TRACKING
         ####################################################
 
         cx = ball["cx"]
+        cy = ball["cy"]
         distance = ball.get("depth", 0.0)
 
-        error = (cx - frame_w / 2) / (frame_w / 2)
+        error_x = (cx - frame_w / 2) / (frame_w / 2)
+        error_y = (cy - frame_h / 2) / (frame_h / 2)
 
         twist = Twist()
 
-        twist.angular.z = -0.6 * error
+        ####################################################
+        # Steering
+        ####################################################
+
+        twist.angular.z = -0.6 * error_x
 
         ####################################################
-        # BAD DEPTH HANDLING
+        # Forward motion
         ####################################################
 
         if distance == 0.0:
-            twist.linear.x = 0.05
-            self.cmd_pub.publish(twist)
-            return
-
-        ####################################################
-        # ARRIVAL CONDITION (REAL METERS)
-        ####################################################
-
-        if distance < 0.30:
-
+            twist.linear.x = 0.1
+        elif distance > 0.6:
+            twist.linear.x = 0.25
+        elif distance > 0.3:
+            twist.linear.x = 0.18
+        else:
             twist.linear.x = 0.0
-            twist.angular.z = 0.0
 
-            self.cmd_pub.publish(twist)
+        self.cmd_pub.publish(twist)
+
+        ####################################################
+        # CAMERA FIX (correct direction)
+        ####################################################
+
+        if abs(error_y) < 0.05:
+            error_y = 0.0
+
+        TILT_SPEED = 0.5
+
+        # FIXED SIGN HERE
+        self.camera_tilt -= TILT_SPEED * error_y
+
+        self.camera_tilt = max(30, min(120, self.camera_tilt))
+
+        ####################################################
+        # SERVO RATE LIMIT
+        ####################################################
+
+        now = time.time()
+
+        if now - self.last_servo_time > 0.1:
+            self.publish_servos()
+            self.last_servo_time = now
+
+        ####################################################
+        # ARRIVAL
+        ####################################################
+
+        if distance > 0 and distance < 0.2:
+            self.cmd_pub.publish(Twist())
 
             self.say("ball found")
 
             self.state = "ARRIVED"
 
-            self.get_logger().info(f"Arrived at {distance:.2f} meters")
+            self.get_logger().info(f"Arrived at {distance:.2f}m")
 
-            return
-
-        ####################################################
-        # SMART SPEED CONTROL
-        ####################################################
-
-        if distance > 1.0:
-            twist.linear.x = 0.3
-        elif distance > 0.6:
-            twist.linear.x = 0.15
-        else:
-            twist.linear.x = 0.08
-
-        self.cmd_pub.publish(twist)
-
-
-############################################################
 
 def main(args=None):
 

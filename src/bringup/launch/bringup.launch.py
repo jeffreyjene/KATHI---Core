@@ -27,7 +27,6 @@ def generate_launch_description():
     ##################################################
     # AUDIO SETUP
     ##################################################
-
     set_audio = ExecuteProcess(
         cmd=[
             'bash', '-c',
@@ -37,8 +36,11 @@ def generate_launch_description():
 
             echo "Selecting audio devices..."
 
-            SINK=$(pactl list short sinks | grep -i usb | grep -v monitor | awk '{print $2}' | head -n 1)
-            SOURCE=$(pactl list short sources | grep -i usb | grep input | grep -v monitor | awk '{print $2}' | head -n 1)
+            # 🔊 Exact speaker (KTMicro)
+            SINK=$(pactl list short sinks | grep "KTMicro" | grep analog-stereo | awk '{print $2}' | head -n 1)
+
+            # 🎤 Matching mic
+            SOURCE=$(pactl list short sources | grep "KTMicro" | grep input | awk '{print $2}' | head -n 1)
 
             echo "Using sink: $SINK"
             echo "Using source: $SOURCE"
@@ -46,10 +48,14 @@ def generate_launch_description():
             if [ -n "$SINK" ]; then
                 pactl set-default-sink "$SINK"
                 pactl set-sink-volume "$SINK" 120%
+            else
+                echo "WARNING: No matching sink found"
             fi
 
             if [ -n "$SOURCE" ]; then
                 pactl set-default-source "$SOURCE"
+            else
+                echo "WARNING: No matching source found"
             fi
 
             echo "Audio setup complete"

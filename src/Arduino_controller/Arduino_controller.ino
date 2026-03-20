@@ -1,4 +1,9 @@
 #include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();
+
 
 //////////////////////////////////////////////////////////////
 // Robot geometry (KATHI)
@@ -178,17 +183,44 @@ float readVoltage()
 
 void parseCommand(String line)
 {
-  if (!line.startsWith("V")) return;
+  //////////////////////////////////////////////////////////
+  // VELOCITY COMMAND (UNCHANGED)
+  //////////////////////////////////////////////////////////
 
-  int c1 = line.indexOf(' ');
-  int c2 = line.indexOf(' ', c1 + 1);
+  if (line.startsWith("V"))
+  {
+    int c1 = line.indexOf(' ');
+    int c2 = line.indexOf(' ', c1 + 1);
 
-  if (c1 < 0 || c2 < 0) return;
+    if (c1 < 0 || c2 < 0) return;
 
-  linear_cmd = line.substring(c1 + 1, c2).toFloat();
-  angular_cmd = line.substring(c2 + 1).toFloat();
+    linear_cmd = line.substring(c1 + 1, c2).toFloat();
+    angular_cmd = line.substring(c2 + 1).toFloat();
 
-  last_cmd_time = millis();
+    last_cmd_time = millis();
+  }
+
+  //////////////////////////////////////////////////////////
+  // SERVO COMMAND (NEW — SAFE ADDITION)
+  //////////////////////////////////////////////////////////
+
+  else if (line.startsWith("S"))
+  {
+    int s1, s2, s3;
+
+    if (sscanf(line.c_str(), "S %d %d %d", &s1, &s2, &s3) == 3)
+    {
+      // Apply your limits
+      s1 = constrain(s1, 0, 180);     // arm
+      s2 = constrain(s2, 90, 130);    // claw
+      s3 = constrain(s3, 30, 120);    // camera
+
+      // Send to PCA9685
+      setServo(0, s1);
+      setServo(1, s2);
+      setServo(2, s3);
+    }
+  }
 }
 
 //////////////////////////////////////////////////////////////
@@ -351,6 +383,20 @@ void controlLoop()
   Serial.println(voltage);
 }
 
+void setServo(int ch, int angle)
+{
+  int pulse;
+
+  if (ch == 1) // claw
+    pulse = map(angle, 90, 130, 300, 380);
+  else if (ch == 2) // camera
+    pulse = map(angle, 60, 120, 280, 400);
+  else // arm
+    pulse = map(angle, 0, 180, 250, 450);
+
+  pwm.setPWM(ch, 0, pulse);
+}
+
 //////////////////////////////////////////////////////////////
 // Setup
 //////////////////////////////////////////////////////////////
@@ -376,6 +422,14 @@ void setup()
 
   last_loop = millis();
   last_cmd_time = millis();
+
+  Wire.begin();
+  pwm.begin();
+  pwm.setPWMFreq(50);
+  
+  setServo(0, 90);
+  setServo(1, 90);
+  setServo(2, 90);
 
   Serial.println("KATHI READY");
 }

@@ -2,16 +2,16 @@
 
 import rclpy
 from rclpy.node import Node
+
 from geometry_msgs.msg import Twist
-from std_msgs.msg import Float32
+from std_msgs.msg import Int32MultiArray
 
 import serial
-import logging
 import time
+import logging
 
 PORT = "/dev/kathi_arduino"
 BAUD = 115200
-
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,15 +27,20 @@ class KathiDriver(Node):
 
         super().__init__("kathi_driver")
 
-        logger.info("Starting KATHI motor driver")
+        logger.info("Starting KATHI driver")
+
+        ##################################################
+        # SERIAL
+        ##################################################
 
         self.ser = None
         self.connect_serial()
 
         ##################################################
-        # ROS interfaces
+        # ROS INTERFACES
         ##################################################
 
+        # Motor commands
         self.create_subscription(
             Twist,
             "/cmd_vel",
@@ -43,166 +48,119 @@ class KathiDriver(Node):
             10
         )
 
-        self.voltage_pub = self.create_publisher(
-            Float32,
-            "/battery_voltage",
+        # Servo commands
+        self.create_subscription(
+            Int32MultiArray,
+            "/servo_cmd",
+            self.servo_callback,
             10
         )
 
         ##################################################
-        # state
+        # STATE
         ##################################################
 
-        self.voltage = None
-        self.low_battery_warned = False
-        self.last_voltage_log = time.time()
+        # Motor command timing (for rate limiting)
+        self.last_cmd_time = 0.0
+
+        # Servo command timing (for rate limiting)
+        self.last_servo_time = 0.0
 
         ##################################################
-        # timers
+        # OPTIONAL: initial servo position
         ##################################################
 
-        self.create_timer(0.01, self.read_serial)
+        # Send a startup position so everything is centered
+        time.sleep(0.5)
+
+        try:
+            self.ser.write(b"S 90 90 90\n")
+            logger.info("Initialized servos to neutral position")
+        except Exception as e:
+            logger.warning(f"Failed to send initial servo command: {e}")
 
     ########################################################
-    # Serial connection
+    # SERIAL CONNECTION
     ########################################################
 
     def connect_serial(self):
 
         while rclpy.ok():
-
             try:
-
                 self.ser = serial.Serial(PORT, BAUD, timeout=1)
-
+                time.sleep(2)  # allow Arduino reset
                 logger.info(f"Connected to {PORT}")
-
                 return
 
             except Exception as e:
-
                 logger.warning(f"Waiting for Arduino: {e}")
-
                 time.sleep(1)
 
     ########################################################
-    # Send velocity command
+    # CMD_VEL HANDLER (FIXED)
     ########################################################
 
     def cmd_callback(self, msg):
 
+        now = time.time()
+
+        # limit to 20 Hz
+        if now - self.last_cmd_time < 0.05:
+            return
+
         linear = msg.linear.x
         angular = msg.angular.z
 
+        self.last_cmd_time = now
+
         cmd = f"V {linear:.3f} {angular:.3f}\n"
 
-        try:
+        logger.info(f"SEND: {cmd.strip()}")
 
+        try:
             self.ser.write(cmd.encode())
 
         except Exception as e:
-
             logger.error(f"Serial write error: {e}")
-
             self.connect_serial()
 
     ########################################################
-    # Read Arduino telemetry
+    # SERVO HANDLER (SAFE)
     ########################################################
 
-    def read_serial(self):
+    def servo_callback(self, msg):
 
-        if self.ser is None:
+        if len(msg.data) < 3:
             return
 
-        if not self.ser.in_waiting:
-            return
+        s1, s2, s3 = msg.data[:3]
 
-        try:
-
-            line = self.ser.readline().decode(errors="ignore").strip()
-
-        except Exception as e:
-
-            logger.error(f"Serial read error: {e}")
-
-            self.connect_serial()
-
-            return
-
-        if not line:
-            return
-
-        parts = line.split()
-
-        if parts[0] != "STATE":
-            return
-
-        if len(parts) != 8:
-
-            logger.warning(f"Bad STATE line: {line}")
-
-            return
-
-        try:
-
-            _, lt, rt, lv, rv, pl, pr, v = parts
-
-            v = float(v)
-
-        except Exception:
-
-            logger.warning(f"Parse error: {line}")
-
-            return
-
-        ##################################################
-        # ignore invalid readings
-        ##################################################
-
-        if v <= 0.1:
-            return
-
-        ##################################################
-        # store voltage
-        ##################################################
-
-        self.voltage = v
-
-        ##################################################
-        # publish voltage
-        ##################################################
-
-        msg = Float32()
-        msg.data = v
-
-        self.voltage_pub.publish(msg)
-
-        ##################################################
-        # log occasionally
-        ##################################################
+        # Apply limits (same as Arduino)
+        s1 = max(0, min(180, s1))
+        s2 = max(90, min(130, s2))
+        s3 = max(30, min(120, s3))
 
         now = time.time()
 
-        if now - self.last_voltage_log > 2.0:
+        # limit to 10 Hz
+        if now - self.last_servo_time < 0.1:
+            return
 
-            logger.info(f"Battery voltage: {v:.2f}V")
+        self.last_servo_time = now
 
-            self.last_voltage_log = now
+        cmd = f"S {s1} {s2} {s3}\n"
 
-        ##################################################
-        # low battery warning (once)
-        ##################################################
+        logger.info(f"SEND: {cmd.strip()}")
 
-        if v < 11.2 and not self.low_battery_warned:
+        try:
+            self.ser.write(cmd.encode())
 
-            logger.warning(f"LOW BATTERY: {v:.2f}V")
+        except Exception as e:
+            logger.error(f"Serial write error: {e}")
+            self.connect_serial()
 
-            self.low_battery_warned = True
 
-        if v > 11.5:
-            self.low_battery_warned = False
-
+############################################################
 
 def main(args=None):
 
@@ -213,7 +171,6 @@ def main(args=None):
     rclpy.spin(node)
 
     node.destroy_node()
-
     rclpy.shutdown()
 
 
